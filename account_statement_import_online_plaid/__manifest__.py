@@ -18,6 +18,7 @@
         ],
     },
     "external_dependencies": {
-        "python": ["plaid-python"],
+        # Version 48 moved the request models and API to plaid.legacy.
+        "python": ["plaid-python<48"],
     },
 }
