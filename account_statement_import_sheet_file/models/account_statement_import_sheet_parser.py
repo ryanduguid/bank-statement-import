@@ -15,7 +15,7 @@ from decimal import Decimal
 from importlib import import_module
 from io import BytesIO, StringIO
 from os import path
-from zipfile import BadZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
@@ -25,6 +25,36 @@ from odoo import api, models
 from odoo.exceptions import UserError
 
 _logger = logging.getLogger(__name__)
+
+MAX_XLSX_MEMBERS = 1024
+MAX_XLSX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+_XLSX_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _check_xlsx_zip_bounds(
+    stream,
+    max_members=MAX_XLSX_MEMBERS,
+    max_bytes=MAX_XLSX_UNCOMPRESSED_BYTES,
+):
+    """Return an error reason when a zip archive exceeds safety limits, else None."""
+    with ZipFile(stream) as archive:
+        members = archive.infolist()
+        if len(members) > max_members:
+            return "size"
+        total = 0
+        for info in members:
+            if info.flag_bits & 0x1:
+                return "encrypted"
+            if info.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+                return "compression"
+            if info.file_size > max_bytes:
+                return "size"
+            with archive.open(info) as member:
+                while chunk := member.read(_XLSX_READ_CHUNK_BYTES):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return "size"
+    return None
 
 
 class AccountStatementImportSheetParser(models.TransientModel):
@@ -174,6 +204,24 @@ class AccountStatementImportSheetParser(models.TransientModel):
     def _parse_data_openpyxl(self, mapping, data_file):
         try:
             with BytesIO(data_file) as stream:
+                error = _check_xlsx_zip_bounds(stream)
+                if error == "encrypted":
+                    raise UserError(
+                        self.env._("Password-protected spreadsheets are not supported.")
+                    )
+                if error == "compression":
+                    raise UserError(
+                        self.env._(
+                            "The spreadsheet uses an unsupported compression method."
+                        )
+                    )
+                if error:
+                    raise UserError(
+                        self.env._(
+                            "The spreadsheet expands beyond the allowed size limit."
+                        )
+                    )
+                stream.seek(0)
                 workbook = load_workbook(stream, data_only=True)
                 sheet = workbook.worksheets[0]
                 workbook.close()
