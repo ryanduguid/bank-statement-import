@@ -8,13 +8,21 @@ from base64 import b64decode, b64encode
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
+from struct import pack
 from unittest.mock import patch
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZipFile
 
 from openpyxl import Workbook
 
 from odoo.exceptions import UserError, ValidationError
 from odoo.tests import Form
 from odoo.tools import float_round, mute_logger
+
+from odoo.addons.account_statement_import_sheet_file.models.account_statement_import_sheet_parser import (  # noqa: E501
+    MAX_XLSX_MEMBERS,
+    MAX_XLSX_UNCOMPRESSED_BYTES,
+    _check_xlsx_zip_bounds,
+)
 
 from .common import Common
 
@@ -1273,3 +1281,152 @@ class TestAccountStatementImportSheetFile(Common):
                 (transaction,) = self.parser._convert_line_to_transactions(row)
                 self.assertNotIn("currency_id", transaction)
                 self.assertEqual(transaction["amount"], "25.00")
+
+    def test_xlsx_zip_bomb_single_member_rejected_before_load_workbook(self):
+        stream = BytesIO()
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "xl/worksheets/sheet1.xml", b"0" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1)
+            )
+        with (
+            patch(
+                "odoo.addons.account_statement_import_sheet_file.models."
+                "account_statement_import_sheet_parser.load_workbook",
+                side_effect=AssertionError("load_workbook must not be called"),
+            ),
+            self.assertRaisesRegex(UserError, "expands beyond the allowed size limit"),
+        ):
+            self.parser._parse_data_openpyxl(
+                self.sample_statement_map, stream.getvalue()
+            )
+
+    def test_xlsx_zip_bomb_multi_member_rejected_by_stream_limit(self):
+        half_plus_one = MAX_XLSX_UNCOMPRESSED_BYTES // 2 + 1
+        stream = BytesIO()
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("xl/worksheets/sheet1.xml", b"0" * half_plus_one)
+            archive.writestr("xl/worksheets/sheet2.xml", b"0" * half_plus_one)
+        with (
+            patch(
+                "odoo.addons.account_statement_import_sheet_file.models."
+                "account_statement_import_sheet_parser.load_workbook",
+                side_effect=AssertionError("load_workbook must not be called"),
+            ),
+            self.assertRaisesRegex(UserError, "expands beyond the allowed size limit"),
+        ):
+            self.parser._parse_data_openpyxl(
+                self.sample_statement_map, stream.getvalue()
+            )
+
+    def test_xlsx_zip_excessive_member_count_rejected_before_load_workbook(self):
+        stream = BytesIO()
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+            for index in range(MAX_XLSX_MEMBERS + 1):
+                archive.writestr(f"xl/entry_{index}.xml", b"")
+        with (
+            patch(
+                "odoo.addons.account_statement_import_sheet_file.models."
+                "account_statement_import_sheet_parser.load_workbook",
+                side_effect=AssertionError("load_workbook must not be called"),
+            ),
+            self.assertRaisesRegex(UserError, "expands beyond the allowed size limit"),
+        ):
+            self.parser._parse_data_openpyxl(
+                self.sample_statement_map, stream.getvalue()
+            )
+
+    def test_xlsx_zip_unsupported_compression_rejected_before_load_workbook(self):
+        for compression in (ZIP_BZIP2, ZIP_LZMA):
+            with self.subTest(compression=compression):
+                stream = BytesIO()
+                with ZipFile(stream, "w", compression=compression) as archive:
+                    archive.writestr("xl/worksheets/sheet1.xml", b"0" * 1024)
+                with (
+                    patch(
+                        "odoo.addons.account_statement_import_sheet_file.models."
+                        "account_statement_import_sheet_parser.load_workbook",
+                        side_effect=AssertionError("load_workbook must not be called"),
+                    ),
+                    self.assertRaisesRegex(UserError, "unsupported compression method"),
+                ):
+                    self.parser._parse_data_openpyxl(
+                        self.sample_statement_map, stream.getvalue()
+                    )
+
+    def test_xlsx_zip_encrypted_entry_rejected_before_load_workbook(self):
+        stream = BytesIO()
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("xl/worksheets/sheet1.xml", b"data")
+        raw = bytearray(stream.getvalue())
+        raw[6:8] = pack("<H", 0x1)
+        cd = raw.index(b"PK\x01\x02")
+        raw[cd + 8 : cd + 10] = pack("<H", 0x1)
+        with (
+            patch(
+                "odoo.addons.account_statement_import_sheet_file.models."
+                "account_statement_import_sheet_parser.load_workbook",
+                side_effect=AssertionError("load_workbook must not be called"),
+            ),
+            self.assertRaisesRegex(
+                UserError, "Password-protected spreadsheets are not supported"
+            ),
+        ):
+            self.parser._parse_data_openpyxl(self.sample_statement_map, bytes(raw))
+
+    def test_xlsx_zip_spoofed_file_size_does_not_call_load_workbook(self):
+        stream = BytesIO()
+        with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr(
+                "xl/worksheets/sheet1.xml", b"0" * (MAX_XLSX_UNCOMPRESSED_BYTES + 1)
+            )
+        raw = bytearray(stream.getvalue())
+        raw[22:26] = pack("<I", 0)
+        cd = raw.index(b"PK\x01\x02")
+        raw[cd + 24 : cd + 28] = pack("<I", 0)
+        with patch(
+            "odoo.addons.account_statement_import_sheet_file.models."
+            "account_statement_import_sheet_parser.load_workbook",
+            side_effect=AssertionError("load_workbook must not be called"),
+        ):
+            self.assertIsNone(
+                self.parser._parse_data_openpyxl(self.sample_statement_map, bytes(raw))
+            )
+
+    def test_xlsx_zip_exact_member_and_byte_boundaries(self):
+        for count, expected in ((3, None), (4, "size")):
+            stream = BytesIO()
+            with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+                for index in range(count):
+                    archive.writestr(f"xl/entry_{index}.xml", b"")
+            with self.subTest(member_count=count):
+                self.assertEqual(
+                    _check_xlsx_zip_bounds(BytesIO(stream.getvalue()), max_members=3),
+                    expected,
+                )
+        for size, expected in ((16, None), (17, "size")):
+            stream = BytesIO()
+            with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
+                archive.writestr("xl/a.xml", b"0" * 8)
+                archive.writestr("xl/b.xml", b"0" * (size - 8))
+            with self.subTest(total_bytes=size):
+                self.assertEqual(
+                    _check_xlsx_zip_bounds(BytesIO(stream.getvalue()), max_bytes=16),
+                    expected,
+                )
+
+    def test_non_zip_bytes_fall_through_openpyxl_to_csv_parser(self):
+        data = b"Date,Amount,Label\n09/01/2026,25.00,Deposit\n"
+        self.assertIsNone(
+            self.parser._parse_data_openpyxl(self.sample_statement_map, data)
+        )
+        mapping = self.sample_statement_map.copy(
+            {
+                "original_currency_column": False,
+                "original_amount_column": False,
+                "partner_name_column": False,
+                "bank_account_column": False,
+            }
+        )
+        with patch.dict("sys.modules", {"xlrd": None, "chardet": None}):
+            lines = self.parser._parse_lines(mapping, data, "USD")
+        self.assertEqual([line["amount"] for line in lines], [25.0])
